@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { registerSpeechHttp } from "./speech-http";
-import { type SpeechInput } from "./speech";
+import { SpeechError, type SpeechInput } from "./speech";
 import plugin from "./server";
 
 const request = (body: unknown = { text: "Hello", voiceId: "edge:en-US-AriaNeural" }): RequestInit => ({ headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -53,6 +53,23 @@ describe("speech HTTP", () => {
     expect((await fetch("POST", "/speech/prepare", request({ text: "x", voiceId: "device:default" }))).status).toBe(400);
     expect((await fetch("POST", "/speech/prepare", { body: "{}" })).status).toBe(400);
     expect(synthesize).not.toHaveBeenCalled();
+  });
+  it("correlates synthesis errors with an opaque attempt and ignores malformed correlation headers", async () => {
+    const { fetch, harness, synthesize } = setup();
+    synthesize.mockRejectedValue(new SpeechError("timeout", "private upstream message", 504));
+    const body = request({ text: "private reply", voiceId: "edge:en-US-AriaNeural" });
+    const session = "14087cfd-a789-46f3-bc56-b14476860d22";
+    const headers = new Headers(body.headers);
+    headers.set("x-hands-free-attempt", `${session}.1.3.7.2`);
+    expect((await fetch("POST", "/speech/prepare", { ...body, headers })).status).toBe(504);
+    headers.set("x-hands-free-attempt", `${session}.1.3.7.2.private-token`);
+    expect((await fetch("POST", "/speech/prepare", { ...body, headers })).status).toBe(504);
+    const messages = harness.logEntries.map(entry => entry.message);
+    expect(messages).toEqual([
+      expect.stringMatching(/prepare=timeout status=504 .* session=14087cfd-a789-46f3-bc56-b14476860d22 turn=1 item=3 clip=7 attempt=2$/),
+      expect.stringMatching(/prepare=timeout status=504 elapsedMs=\d+$/),
+    ]);
+    expect(messages.join(" ")).not.toContain("private");
   });
   it("caps retained jobs without evicting an active player", async () => {
     const { fetch } = setup();

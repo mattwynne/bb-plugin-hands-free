@@ -48,7 +48,17 @@ export function stableSpeechPrefix(text: string): number {
 }
 
 export function speechChunks(markdown: string): string[] {
-  let text = plainSpeechText(markdown);
+  return splitSpeechText(plainSpeechText(markdown));
+}
+
+// A stable plain-prose prefix can contain several sentences in one feed read.
+export function streamedSpeechChunks(prefix: string): string[] {
+  if (typeof Intl.Segmenter !== "function") return speechChunks(prefix);
+  return Array.from(new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(prefix))
+    .flatMap(({ segment }) => speechChunks(segment));
+}
+
+export function splitSpeechText(text: string): string[] {
   const chunks: string[] = [];
   while (text.length > 700) {
     const space = text.slice(0, 700).search(/\s+\S*$/u);
@@ -58,4 +68,37 @@ export function speechChunks(markdown: string): string[] {
   }
   if (text) chunks.push(text);
   return chunks;
+}
+
+export function matchingSpeechPrefix(text: string, prefix: string): number {
+  // Markdown can turn spaces into line breaks. Match complete tokens while
+  // retaining the offset in the canonical text.
+  const token = /\S+\s*/uy;
+  for (const word of prefix.match(/\S+/gu) ?? []) {
+    if (token.exec(text)?.[0].trimEnd() !== word) return 0;
+  }
+  return token.lastIndex;
+}
+
+// Count only finished clips. When a clip contains a rewrite, complete matching
+// sentences within it are safe to skip, but a shared fragment of a sentence is not.
+export function heardSpeechPrefix(text: string, heard: string[]): number {
+  let offset = 0;
+  for (const clip of heard) {
+    const length = matchingSpeechPrefix(text.slice(offset), clip);
+    if (length) {
+      offset += length;
+      continue;
+    }
+    if (typeof Intl.Segmenter === "function") {
+      const sentences = Array.from(new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(clip));
+      for (const { segment } of sentences.slice(0, -1)) {
+        const length = matchingSpeechPrefix(text.slice(offset), segment.trimEnd());
+        if (!length) break;
+        offset += length;
+      }
+    }
+    break;
+  }
+  return offset;
 }

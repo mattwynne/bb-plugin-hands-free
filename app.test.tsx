@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { act, fireEvent, waitFor } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
+import { experimental_useAppPanel, useBbNavigate, useSdk, type PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 
 const app = await loadPluginApp(() => import("./app"));
 type FeedState = "ready" | "thinking" | "attention" | "failed";
@@ -36,8 +36,6 @@ it("registers Hands-Free on the existing sidebar route", () => {
   expect(app.settingsSections[0]?.title).toBeUndefined(); // Avoid a duplicate Voice heading.
   expect(app.navPanels).toHaveLength(1);
   expect(app.navPanels[0]).toMatchObject({ id: "hands-free", path: "hands-free", title: "Hands-Free" });
-  expect(app.threadHeaderActions).toHaveLength(1);
-  expect(app.threadHeaderActions[0]).toMatchObject({ id: "open-hands-free", title: "Hands-Free" });
 
   const page = renderSlot(app.navPanels[0]!, { subPath: "" }, { sidebarThreads: { threads: [] } });
   expect(page.getByRole("main", { name: "Hands-Free" })).toBeTruthy();
@@ -50,11 +48,30 @@ it("registers Hands-Free on the existing sidebar route", () => {
   expect(unselectedControl.disabled).toBe(true);
   expect(unselectedControl.querySelector('[data-icon="Mic"]')).not.toBeNull();
   page.lifecycle.unmount();
+});
 
-  const header = renderSlot(app.threadHeaderActions[0]!, {
-    threadId: "th_1", projectId: "prj_1", isCompactViewport: false,
-  });
-  expect(header.getByRole("button", { name: "Open Hands-Free for this thread" })).toBeTruthy();
+it("opens the Hands-Free panel for the thread whose header action ran", () => {
+  expect(app.threadActions).toHaveLength(1);
+  const registration = app.threadActions[0]!;
+  expect(registration).toMatchObject({ id: "open-hands-free", title: "Hands-Free", icon: "Mic", placement: "header" });
+  const header = renderSlot({
+    component: function HeaderAction() {
+      const navigate = useBbNavigate();
+      const sdk = useSdk();
+      const panel = experimental_useAppPanel();
+      const action = registration.item({
+        thread: {
+          id: "th_1", projectId: "prj_1", parentThreadId: null, parentNotifications: "auto",
+          archivedAt: null, pinnedAt: null, sectionId: null, isUnread: false, status: "idle", environment: null,
+        },
+        data: undefined, sdk, navigate, experimental_panel: panel,
+      });
+      return action && <button onClick={() => void action.run({ requestRename: vi.fn() })}>{action.label}</button>;
+    },
+  }, {});
+  expect(header.inspection.navigateCalls).toEqual([]);
+  fireEvent.click(header.getByRole("button", { name: "Hands-Free" }));
+  expect(header.inspection.navigateCalls).toEqual([{ method: "toPluginPanel", path: "hands-free", options: { subPath: "th_1" } }]);
   header.lifecycle.unmount();
 });
 
@@ -391,7 +408,7 @@ it("migrates a retired selection for Edge replies", async () => {
 it("reads a streamed sentence while working, then recovers a missed idle notification without rereading it", async () => {
   vi.useFakeTimers();
   vi.stubGlobal("URL", { createObjectURL: () => "blob:cue", revokeObjectURL: vi.fn() });
-  let player: FakeAudio;
+  let player!: FakeAudio;
   class FakeAudio {
     onended: (() => void) | null = null;
     play = vi.fn(async () => {});
@@ -424,9 +441,323 @@ it("reads a streamed sentence while working, then recovers a missed idle notific
   // Change the snapshot without a realtime notification.
   feed.setState("ready");
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-  expect(prepared).toHaveLength(1);
-  await act(async () => { player.onended?.(); });
   expect(prepared).toEqual(["The first sentence is ready.", "Here is the rest."]);
+  expect(player.play).toHaveBeenCalledTimes(2); // thinking loop and first clip
+  await act(async () => { player.onended?.(); });
+  expect(player.play).toHaveBeenCalledTimes(3);
   fireEvent.click(slot.getByRole("button", { name: "Stop audio" }));
   expect((slot.getByRole("button", { name: "Start dictating" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+async function mountPlayback(options: { statuses?: number[]; rejectPlay?: boolean; defer?: boolean } = {}) {
+  vi.useFakeTimers();
+  vi.stubGlobal("URL", { createObjectURL: () => "blob:cue", revokeObjectURL: vi.fn() });
+  vi.stubGlobal("MediaError", { MEDIA_ERR_NETWORK: 2 });
+  const audioPath = "/api/v1/plugins/hands-free/http/speech/audio";
+  const players: FakeAudio[] = [];
+  const played: string[] = [];
+  const released: string[] = [];
+  let rejectPlay = options.rejectPlay;
+  class FakeAudio {
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    error = { code: 2 };
+    play = vi.fn(async () => {
+      if (rejectPlay && this.src?.startsWith(audioPath)) {
+        rejectPlay = false;
+        throw new DOMException("private playback error", "NotAllowedError");
+      }
+      if (this.src?.startsWith(audioPath)) played.push(this.src.split("?id=")[1]!);
+    });
+    pause = vi.fn();
+    removeAttribute() { this.src = undefined; }
+    load() {}
+    constructor(public src?: string) { players.push(this); }
+  }
+  vi.stubGlobal("Audio", FakeAudio);
+  const prepared: Array<{ text: string; attempt: string; signal: AbortSignal; audioId: string }> = [];
+  const deferred: Array<(expiresAt: number) => void> = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, request?: RequestInit) => {
+    if (url.endsWith("/voices")) return { ok: true, json: async () => ({
+      voices: [{ id: "edge:en-GB-SoniaNeural", name: "Sonia", engine: "edge", language: "en-GB", available: true }],
+    }) };
+    if (!url.endsWith("/prepare")) {
+      if (request?.method === "DELETE") released.push(url.split("?id=")[1]!);
+      return { ok: true };
+    }
+    const audioId = `clip-${prepared.length + 1}`;
+    prepared.push({
+      text: JSON.parse(String(request?.body)).text,
+      attempt: new Headers(request?.headers).get("x-hands-free-attempt")!,
+      signal: request?.signal as AbortSignal,
+      audioId,
+    });
+    const status = options.statuses?.shift() ?? 200;
+    if (status !== 200) return { ok: false, status, json: async () => ({ error: "private upstream error" }) };
+    const expiresAt = options.defer
+      ? await new Promise<number>(resolve => { deferred[prepared.length - 1] = resolve; })
+      : Date.now() + 120_000;
+    return { ok: true, json: async () => ({ audioId, url: `${audioPath}?id=${audioId}`, expiresAt }) };
+  }));
+  const diagnostic = vi.fn(async (_input: unknown) => ({ recorded: true }));
+  const feed = replyFeed("thinking");
+  const page = slot = renderSlot(app.navPanels[0]!, { subPath: "th_1" }, {
+    sidebarThreads: { threads: [{ id: "th_1", title: "My thread" } as PluginSidebarThread] },
+    rpc: { replies: feed.replies, audioDiagnostic: diagnostic },
+  });
+  await act(async () => {});
+  const push = async (state: FeedState, ...events: Array<Pick<ReplyEvent, "kind" | "text"> & { itemId?: string }>) => {
+    feed.append(...events.map(({ itemId = "private-item-id", ...event }) => ({ turnId: "private-turn-id", itemId, ...event })));
+    await feed.update(page, state);
+  };
+  const player = () => players.find(audio => audio.src?.startsWith(audioPath))!;
+  return {
+    page, push, diagnostic, prepared, player, released,
+    texts: () => prepared.map(chunk => chunk.text),
+    playedTexts: () => played.map(id => prepared.find(clip => clip.audioId === id)?.text),
+    respond: (index: number, expiresAt = Date.now() + 120_000) => act(async () => { deferred[index]!(expiresAt); }),
+    end: () => act(async () => { player().onended?.(); }),
+    cues: () => diagnostic.mock.calls.filter(([input]) => (input as { event: string }).event === "cue-play").length,
+  };
+}
+
+it("retries temporary synthesis once, then resumes the failed clip and subsequent final text", async () => {
+  const playback = await mountPlayback({ statuses: [200, 504, 502] });
+  await playback.push("thinking", { kind: "start", text: "" }, { kind: "delta", text: "First sentence is spoken. Second" });
+  const player = playback.player();
+  await playback.push("thinking", { kind: "delta", text: " sentence should resume. Final" });
+  expect(playback.texts()).toEqual(["First sentence is spoken.", "Second sentence should resume."]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(playback.texts()).toEqual(["First sentence is spoken.", "Second sentence should resume.", "Second sentence should resume."]);
+  expect(player.pause).not.toHaveBeenCalled();
+  expect(playback.page.queryByRole("button", { name: "Resume audio" })).toBeNull();
+  await playback.end();
+  await playback.push("ready", { kind: "complete", text: "First sentence is spoken. Second sentence should resume. Final sentence arrived later." });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(playback.prepared).toHaveLength(3);
+  expect(playback.cues()).toBe(0);
+  expect(playback.page.getByRole("button", { name: "Stop audio" })).toBeTruthy();
+  const playsBeforeResume = player.play.mock.calls.length;
+  await act(async () => {
+    fireEvent.click(playback.page.getByRole("button", { name: "Resume audio" }));
+    expect(player.play).toHaveBeenCalledTimes(playsBeforeResume + 1);
+    expect(player.src).toBe("blob:cue");
+  });
+  expect(playback.player()).toBe(player);
+  expect(playback.playedTexts().at(-1)).toBe("Second sentence should resume.");
+  const [session, turn, item, clip] = playback.prepared[1]!.attempt.split(".");
+  expect(playback.prepared.filter(entry => entry.text === "Second sentence should resume.").map(entry => entry.attempt)).toEqual(
+    [1, 2, 3].map(attempt => [session, turn, item, clip, attempt].join(".")),
+  );
+  expect(playback.diagnostic).toHaveBeenCalledWith(expect.objectContaining({
+    session, event: "speech-paused", stage: "synthesis", queue: 1,
+    scope: { turn: Number(turn), item: Number(item), clip: Number(clip), attempt: 2 },
+  }));
+  await playback.end();
+  expect(playback.playedTexts().at(-1)).toBe("Final sentence arrived later.");
+  expect(playback.cues()).toBe(0);
+  await playback.end();
+  expect(playback.cues()).toBe(1);
+  expect(JSON.stringify(playback.diagnostic.mock.calls)).not.toMatch(/private-|private upstream error|sentence should resume/);
+});
+
+it("cancels a scheduled synthesis retry when the user stops the turn", async () => {
+  const playback = await mountPlayback({ statuses: [503] });
+  await playback.push("thinking", { kind: "start", text: "" }, { kind: "delta", text: "The first clip fails. More" });
+  expect(playback.diagnostic).toHaveBeenCalledWith(expect.objectContaining({ event: "speech-retry" }));
+  fireEvent.click(playback.page.getByRole("button", { name: "Stop audio" }));
+  await playback.push("ready", { kind: "complete", text: "The first clip fails. More text stays silent." });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(playback.texts()).toEqual(["The first clip fails."]);
+  expect(playback.cues()).toBe(0);
+});
+
+it.each(["play", "media"] as const)("pauses on a %s failure and Stop audio discards later text from the turn", async stage => {
+  const playback = await mountPlayback({ rejectPlay: stage === "play" });
+  await playback.push("thinking", { kind: "start", text: "" }, { kind: "delta", text: "First sentence is interrupted. Second" });
+  if (stage === "media") await act(async () => { playback.player().onerror?.(); });
+  expect(playback.page.getByRole("button", { name: "Resume audio" })).toBeTruthy();
+  expect(playback.diagnostic).toHaveBeenCalledWith(expect.objectContaining({
+    event: stage === "play" ? "speech-failed" : "speech-error", stage,
+  }));
+  fireEvent.click(playback.page.getByRole("button", { name: "Stop audio" }));
+  await playback.push("ready", { kind: "complete", text: "The rewritten answer should stay silent." });
+  expect(playback.texts()).toEqual(["First sentence is interrupted."]);
+  expect(playback.page.queryByRole("button", { name: "Resume audio" })).toBeNull();
+  expect(playback.cues()).toBe(0);
+});
+
+it.each([true, false])("replaces queued draft speech with a final rewrite (active clip matches: %s)", async activeMatches => {
+  const playback = await mountPlayback();
+  await playback.push("thinking", { kind: "start", text: "" }, { kind: "delta", text: "Keep the heard sentence. Keep the active" });
+  await playback.push("thinking", { kind: "delta", text: " sentence. Discard" });
+  await playback.end();
+  await playback.push("thinking", { kind: "delta", text: " the queued sentence. Pending" });
+  const player = playback.player();
+  const staleEnd = player.onended;
+  const replacement = "Read the canonical explanation.";
+  const finalTail = activeMatches ? replacement : "The active sentence was rewritten. " + replacement;
+  await playback.push("ready", {
+    kind: "complete",
+    text: "Keep the heard sentence. " + (activeMatches ? "Keep the active sentence. " : "") + finalTail,
+  });
+  expect(playback.cues()).toBe(0);
+  if (activeMatches) {
+    expect(playback.playedTexts()).toHaveLength(2);
+    expect(player.pause).not.toHaveBeenCalled();
+    await playback.end();
+  } else {
+    expect(player.pause).toHaveBeenCalledTimes(1);
+    await act(async () => { staleEnd?.(); });
+    expect(playback.cues()).toBe(0);
+  }
+  expect(playback.player()).toBe(player);
+  const stale = playback.prepared.find(chunk => chunk.text === "Discard the queued sentence.")!;
+  expect(playback.released).toContain(stale.audioId);
+  expect(playback.playedTexts()).toEqual(["Keep the heard sentence.", "Keep the active sentence.", finalTail]);
+  await playback.end();
+  expect(playback.cues()).toBe(1);
+});
+
+it("keeps active and queued draft clips and reads the unread tail after an empty completion", async () => {
+  const playback = await mountPlayback();
+  await playback.push("thinking", { kind: "start", text: "" }, { kind: "delta", text: "Keep the active sentence. Keep the queued" });
+  await playback.push("thinking", { kind: "delta", text: " sentence. Read the final fragment" });
+  const player = playback.player();
+  await playback.push("ready", { kind: "complete", text: "" });
+  expect(playback.player()).toBe(player);
+  expect(player.pause).not.toHaveBeenCalled();
+  expect(playback.diagnostic).toHaveBeenCalledWith(expect.objectContaining({
+    event: "speech-reconcile", detail: "draft-fallback", queue: 2,
+  }));
+  await playback.end();
+  await playback.end();
+  expect(playback.texts()).toEqual(["Keep the active sentence.", "Keep the queued sentence.", "Read the final fragment"]);
+  expect(playback.cues()).toBe(0);
+  await playback.end();
+  expect(playback.cues()).toBe(1);
+});
+
+it.each(["active", "paused"] as const)("keeps an interleaved reply in order when the rewritten item is %s", async state => {
+  const playback = await mountPlayback();
+  // The other item starts first but its clip only queues after the draft starts playing.
+  await playback.push("thinking",
+    { itemId: "other", kind: "start", text: "" },
+    { kind: "start", text: "" },
+    { kind: "delta", text: "The draft opening is obsolete. Pending" },
+  );
+  await playback.push("thinking", { itemId: "other", kind: "complete", text: "The other item follows." });
+  if (state === "paused") await act(async () => { playback.player().onerror?.(); });
+  await playback.push("ready", { kind: "complete", text: "Read the canonical opening first." });
+  if (state === "paused") {
+    await act(async () => { fireEvent.click(playback.page.getByRole("button", { name: "Resume audio" })); });
+  }
+  expect(playback.playedTexts()).toEqual(["The draft opening is obsolete.", "Read the canonical opening first."]);
+  await playback.end();
+  expect(playback.playedTexts().at(-1)).toBe("The other item follows.");
+});
+
+it("replaces queued draft audio between two other items without moving either", async () => {
+  const playback = await mountPlayback();
+  await playback.push("thinking",
+    { itemId: "playing", kind: "complete", text: "Already playing." },
+    { itemId: "before", kind: "complete", text: "Queued before the draft." },
+    { kind: "start", text: "" },
+    { kind: "delta", text: "The draft opening is obsolete. Pending" },
+    { itemId: "after", kind: "complete", text: "Queued after the draft." },
+  );
+  await playback.push("ready", { kind: "complete", text: "Canonical replacement." });
+  for (let clip = 0; clip < 3; clip += 1) await playback.end();
+  expect(playback.playedTexts()).toEqual([
+    "Already playing.", "Queued before the draft.", "Canonical replacement.", "Queued after the draft.",
+  ]);
+});
+
+it("prepares the second and third streamed sentences during playback and waits for them in order", async () => {
+  const playback = await mountPlayback({ defer: true });
+  await playback.push("thinking", { kind: "start", text: "" }, {
+    kind: "delta", text: "First sentence starts. Second sentence waits. Third sentence follows. An unfinished",
+  });
+  expect(playback.texts()).toEqual(["First sentence starts.", "Second sentence waits."]);
+  await playback.respond(0);
+  expect(playback.playedTexts()).toEqual(["First sentence starts."]);
+  expect(playback.texts()).toEqual(["First sentence starts.", "Second sentence waits.", "Third sentence follows."]);
+  await playback.respond(2);
+  await playback.end();
+  expect(playback.playedTexts()).toEqual(["First sentence starts."]);
+  expect(playback.cues()).toBe(0);
+  await playback.respond(1);
+  expect(playback.playedTexts()).toEqual(["First sentence starts.", "Second sentence waits."]);
+  await playback.end();
+  expect(playback.playedTexts()).toEqual(["First sentence starts.", "Second sentence waits.", "Third sentence follows."]);
+});
+
+it("buffers at most four clips ahead and fills the next slot when playback advances", async () => {
+  const playback = await mountPlayback();
+  const sentences = ["First clip.", "Second clip.", "Third clip.", "Fourth clip.", "Fifth clip.", "Sixth clip."];
+  await playback.push("thinking", { kind: "start", text: "" }, {
+    kind: "delta", text: sentences.join(" ") + " Pending",
+  });
+  expect(playback.texts()).toEqual(sentences.slice(0, 5));
+  expect(playback.playedTexts()).toEqual(sentences.slice(0, 1));
+  await playback.end();
+  expect(playback.texts()).toEqual(sentences);
+  expect(playback.playedTexts()).toEqual(sentences.slice(0, 2));
+});
+
+it("refreshes an expired head during playback and waits to refresh farther-back expired clips", async () => {
+  const playback = await mountPlayback({ defer: true });
+  await playback.push("thinking", { kind: "start", text: "" }, {
+    kind: "delta", text: "First sentence holds the player. Second sentence expires. Third sentence also expires. Pending",
+  });
+  await playback.respond(0);
+  const soon = Date.now() + 2500;
+  await playback.respond(1, soon);
+  await playback.respond(2, soon);
+  await act(async () => { await vi.advanceTimersByTimeAsync(501); }); // before the next feed poll
+  expect(playback.released).toEqual(["clip-2", "clip-3"]);
+  expect(playback.texts()).toEqual([
+    "First sentence holds the player.", "Second sentence expires.", "Third sentence also expires.", "Second sentence expires.",
+  ]);
+  await playback.respond(3);
+  expect(playback.playedTexts()).toEqual(["First sentence holds the player."]);
+  await playback.end();
+  expect(playback.playedTexts().at(-1)).toBe("Second sentence expires.");
+  expect(playback.texts().at(-1)).toBe("Third sentence also expires.");
+  await playback.respond(4);
+  await playback.end();
+  expect(playback.playedTexts().at(-1)).toBe("Third sentence also expires.");
+  expect(playback.diagnostic).toHaveBeenCalledWith(expect.objectContaining({
+    event: "speech-refresh", stage: "synthesis", detail: "expired",
+  }));
+});
+
+it.each(["stop", "rewrite", "thread change"] as const)("releases ready and late speech data on %s", async action => {
+  const playback = await mountPlayback({ defer: true });
+  await playback.push("thinking", { kind: "start", text: "" }, {
+    kind: "delta", text: "The first draft is playing. The next draft is buffered. The last draft is preparing. Pending",
+  });
+  await playback.respond(0);
+  await playback.respond(1);
+  const staleEnd = playback.player().onended;
+  const stale = playback.prepared[2]!;
+  if (action === "stop") {
+    fireEvent.click(playback.page.getByRole("button", { name: "Stop audio" }));
+  } else if (action === "thread change") {
+    const Panel = app.navPanels[0]!.component;
+    await act(async () => { playback.page.lifecycle.rerender(<Panel subPath="th_2" />); });
+  } else {
+    await playback.push("ready", { kind: "complete", text: "Only the canonical new reply plays now." });
+    await playback.respond(3);
+  }
+  expect(stale.signal.aborted).toBe(true);
+  expect(playback.released).toEqual(expect.arrayContaining(["clip-1", "clip-2"]));
+  await playback.respond(2);
+  await act(async () => { staleEnd?.(); });
+  expect(playback.released).toContain(stale.audioId);
+  expect(playback.playedTexts()).toEqual([
+    "The first draft is playing.",
+    ...(action === "rewrite" ? ["Only the canonical new reply plays now."] : []),
+  ]);
+  expect(playback.cues()).toBe(0);
 });

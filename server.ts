@@ -9,11 +9,27 @@ const replyEvent = z.object({
   kind: z.enum(["start", "delta", "complete"]),
   text: z.string(),
 });
-const audioEvent = z.enum(["thinking", "thinking-play", "thinking-playing", "thinking-pause", "thinking-failed", "pulse", "context", "cue-play", "cue-stop", "speech-prepare", "speech-ready", "speech-play", "speech-playing", "speech-pause", "speech-ended", "speech-error", "speech-cancel", "speech-failed"]);
-const audioDetail = z.enum(["none", "running", "suspended", "interrupted", "closed", "playing", "paused", "ended", "aborted", "not-allowed", "network", "other"]);
+const audioEvent = z.enum(["thinking", "thinking-play", "thinking-playing", "thinking-pause", "thinking-failed", "pulse", "context", "cue-play", "cue-stop", "speech-prepare", "speech-ready", "speech-play", "speech-playing", "speech-pause", "speech-ended", "speech-error", "speech-cancel", "speech-failed", "speech-reconcile", "speech-retry", "speech-paused", "speech-resume", "speech-stop", "speech-refresh"]);
+const audioDetail = z.enum(["none", "running", "suspended", "interrupted", "closed", "playing", "paused", "ended", "aborted", "not-allowed", "network", "other", "voice-unavailable", "append", "rewrite", "restart", "matched", "draft-fallback", "expired"]);
+const playbackCounter = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const playbackScope = z.object({
+  turn: playbackCounter,
+  item: playbackCounter,
+  clip: playbackCounter.optional(),
+  attempt: playbackCounter.optional(),
+}).strict();
+export type PlaybackScope = z.infer<typeof playbackScope>;
+const audioDiagnosticInput = z.object({
+  session: z.string().uuid(), event: audioEvent, detail: audioDetail,
+  elapsedMs: z.number().int().min(0).max(3_600_000),
+  scope: playbackScope.optional(),
+  queue: playbackCounter.optional(),
+  stage: z.enum(["synthesis", "play", "media"]).optional(),
+}).strict();
+export type AudioDiagnostic = z.infer<typeof audioDiagnosticInput>;
 export const rpcContract = defineRpcContract({
   audioDiagnostic: {
-    input: z.object({ session: z.string().uuid(), event: audioEvent, detail: audioDetail, elapsedMs: z.number().int().min(0).max(3_600_000) }).strict(),
+    input: audioDiagnosticInput,
     output: z.object({ recorded: z.boolean() }),
   },
   replies: {
@@ -46,10 +62,11 @@ export default function plugin(bb: BbPluginApi) {
     return interactions.length > 0 ? "attention" : "thinking";
   }
   bb.rpc.register(rpcContract, {
-    audioDiagnostic: ({ session, event, detail, elapsedMs }) => {
+    audioDiagnostic: ({ session, event, detail, elapsedMs, scope, queue, stage }) => {
       if (Date.now() - windowStart >= 60_000) { windowStart = Date.now(); count = 0; }
       if (++count > 120) return { recorded: false };
-      bb.log.info(`audio session=${session} event=${event} detail=${detail} elapsedMs=${elapsedMs}`);
+      const identifiers = scope ? ` turn=${scope.turn} item=${scope.item}${scope.clip === undefined ? "" : ` clip=${scope.clip}`}${scope.attempt === undefined ? "" : ` attempt=${scope.attempt}`}` : "";
+      bb.log.info(`audio session=${session} event=${event} detail=${detail} elapsedMs=${elapsedMs}${identifiers}${stage ? ` stage=${stage}` : ""}${queue === undefined ? "" : ` queue=${queue}`}`);
       return { recorded: true };
     },
     replies: async ({ threadId, after }) => {

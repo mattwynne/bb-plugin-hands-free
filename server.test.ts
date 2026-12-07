@@ -27,11 +27,15 @@ describe("hands-free", () => {
   it("records bounded audio lifecycle events without accepting reply text or arbitrary errors", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "hands-free" });
     plugin(bb);
-    const input = { session: "51c0b6db-5c61-4094-bbc3-ae5373abc18d", event: "speech-failed", detail: "aborted", elapsedMs: 123 };
+    const input = {
+      session: "51c0b6db-5c61-4094-bbc3-ae5373abc18d", event: "speech-failed", detail: "aborted", elapsedMs: 123,
+      scope: { turn: 1, item: 2, clip: 3, attempt: 4 }, stage: "play", queue: 5,
+    };
     expect(await harness.behavior.callRpc("audioDiagnostic", input)).toEqual({ recorded: true });
-    expect(harness.logEntries.some(entry => entry.message.includes("event=speech-failed detail=aborted elapsedMs=123"))).toBe(true);
+    expect(harness.logEntries.some(entry => entry.message.includes("event=speech-failed detail=aborted elapsedMs=123 turn=1 item=2 clip=3 attempt=4 stage=play queue=5"))).toBe(true);
     await expect(harness.behavior.callRpc("audioDiagnostic", { ...input, text: "Private answer" })).rejects.toThrow();
     await expect(harness.behavior.callRpc("audioDiagnostic", { ...input, detail: "Private error details" })).rejects.toThrow();
+    await expect(harness.behavior.callRpc("audioDiagnostic", { ...input, scope: { ...input.scope, item: "private-item-id" } })).rejects.toThrow();
     for (let i = 1; i < 120; i++) await harness.behavior.callRpc("audioDiagnostic", input);
     expect(await harness.behavior.callRpc("audioDiagnostic", input)).toEqual({ recorded: false });
     await harness.lifecycle.dispose();
@@ -44,6 +48,7 @@ describe("hands-free", () => {
       { seq: 9, scope, type: "item/agentMessage/delta", data: { itemId: "answer", delta: "First sentence." } },
       { seq: 10, scope, type: "item/agentMessage/delta", data: { itemId: "nested", parentToolCallId: "tool", delta: "Nested output" } },
       { seq: 11, scope, type: "item/completed", data: { item: { id: "answer", type: "agentMessage", text: "First sentence. Second sentence." } } },
+      { seq: 12, scope, type: "item/completed", data: { item: { id: "empty", type: "agentMessage", text: "" } } },
     ];
     const list = vi.fn().mockResolvedValueOnce([{ seq: 8 }]).mockResolvedValueOnce(rows);
     const { bb, harness } = createFakePluginHost({ pluginId: "hands-free", sdk: {
@@ -54,14 +59,15 @@ describe("hands-free", () => {
       state: "thinking", archived: false, cursor: 8, more: false, events: [],
     });
     expect(await harness.behavior.callRpc("replies", { threadId: "th_1", after: 8 })).toEqual({
-      state: "thinking", archived: false, cursor: 11, more: false,
+      state: "thinking", archived: false, cursor: 12, more: false,
       events: [
         { kind: "delta", turnId: "turn-1", itemId: "answer", text: "First sentence." },
         { kind: "complete", turnId: "turn-1", itemId: "answer", text: "First sentence. Second sentence." },
+        { kind: "complete", turnId: "turn-1", itemId: "empty", text: "" },
       ],
     });
     expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "th_1", afterSeq: "8", order: "asc" }));
-    await harness.behavior.emitThreadEvent("experimental_thread.events", { thread, sequence: 11 });
+    await harness.behavior.emitThreadEvent("experimental_thread.events", { thread, sequence: 12 });
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Private answer" });
     expect(harness.realtimeSignals).toEqual([
       { channel: "hands-free/thread-state", payload: { threadId: "th_1" } },
